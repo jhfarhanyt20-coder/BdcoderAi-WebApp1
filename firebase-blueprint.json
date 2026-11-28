@@ -1,0 +1,215 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and workspace preferences strictly isolated to the owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google sign-in.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address (PII, owner-only read/write).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "language": {
+          "type": "string",
+          "enum": ["en", "bn"],
+          "description": "Preferred UI language."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "language", "createdAt", "updatedAt"]
+    },
+    "UserProvider": {
+      "title": "UserProvider",
+      "description": "User's privately saved custom AI provider configuration (Base URL, API key, and selected models).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique provider identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the provider owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the custom provider.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "Provider API Base URL.",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "User's private provider API key.",
+          "minLength": 0,
+          "maxLength": 512
+        },
+        "apiFormat": {
+          "type": "string",
+          "enum": ["auto", "openai", "anthropic", "gemini"],
+          "description": "Wire protocol format."
+        },
+        "isDemo": {
+          "type": "boolean",
+          "description": "Whether this entry is the built-in sandbox provider."
+        },
+        "models": {
+          "type": "array",
+          "description": "Bounded list of saved models (up to 100) for this provider."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when provider was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when provider was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "baseUrl",
+        "apiKey",
+        "apiFormat",
+        "isDemo",
+        "models",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserConversation": {
+      "title": "UserConversation",
+      "description": "User's privately saved chat conversation and compaction state.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique conversation identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the conversation owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "selectedProviderId": {
+          "type": "string",
+          "description": "Active provider ID.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "selectedModelId": {
+          "type": "string",
+          "description": "Active model ID.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "systemPrompt": {
+          "type": "string",
+          "description": "Optional custom system prompt.",
+          "minLength": 0,
+          "maxLength": 8000
+        },
+        "temperature": {
+          "type": "number",
+          "description": "Sampling temperature (0 to 2)."
+        },
+        "compactionsCount": {
+          "type": "number",
+          "description": "Count of context compactions performed."
+        },
+        "messages": {
+          "type": "array",
+          "description": "Bounded list of messages (up to 200) stored compactly."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when conversation was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when conversation was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "selectedProviderId",
+        "selectedModelId",
+        "systemPrompt",
+        "temperature",
+        "compactionsCount",
+        "messages",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account root document (owner-only access, PII isolated)."
+    },
+    "/users/{userId}/providers/{providerId}": {
+      "schema": { "$ref": "#/entities/UserProvider" },
+      "description": "Per-user private custom AI provider configurations and API keys."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/UserConversation" },
+      "description": "Per-user private chat conversations."
+    }
+  }
+}

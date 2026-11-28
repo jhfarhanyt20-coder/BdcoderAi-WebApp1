@@ -1,0 +1,6 @@
+{
+  "name": "OmniRoute",
+  "description": "Universal AI API workbench supporting custom providers like Z Code AI, automatic live model discovery, and inline composer model metadata.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

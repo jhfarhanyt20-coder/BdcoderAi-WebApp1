@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Pillar 2: Standalone Validation Blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'email', 'language', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'email', 'language', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.language is string
+        && data.language.size() <= 8
+        && data.language in ['en', 'bn']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProvider(data, userId, providerId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'baseUrl', 'apiKey', 'apiFormat', 'isDemo', 'models', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'baseUrl', 'apiKey', 'apiFormat', 'isDemo', 'models', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && data.id == providerId
+        && isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.baseUrl is string
+        && data.baseUrl.size() >= 1
+        && data.baseUrl.size() <= 512
+        && data.apiKey is string
+        && data.apiKey.size() <= 512
+        && data.apiFormat is string
+        && data.apiFormat.size() <= 16
+        && data.apiFormat in ['auto', 'openai', 'anthropic', 'gemini']
+        && data.isDemo is bool
+        && data.models is list
+        && data.models.size() <= 100
+        && (data.models.size() == 0 || data.models[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserConversation(data, userId, conversationId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'selectedProviderId', 'selectedModelId', 'systemPrompt', 'temperature', 'compactionsCount', 'messages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'selectedProviderId', 'selectedModelId', 'systemPrompt', 'temperature', 'compactionsCount', 'messages', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && data.id == conversationId
+        && isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.selectedProviderId is string
+        && data.selectedProviderId.size() <= 128
+        && data.selectedModelId is string
+        && data.selectedModelId.size() <= 160
+        && data.systemPrompt is string
+        && data.systemPrompt.size() <= 8000
+        && data.temperature is number
+        && data.temperature >= 0
+        && data.temperature <= 2
+        && data.compactionsCount is number
+        && data.compactionsCount >= 0
+        && data.compactionsCount <= 1000
+        && data.messages is list
+        && data.messages.size() <= 200
+        && (data.messages.size() == 0 || data.messages[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection: /users/{userId} (PII strictly owner-only; no list allowed)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'language', 'updatedAt'])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Subcollection: /users/{userId}/providers/{providerId}
+      match /providers/{providerId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(providerId)
+          && parentUserExists(userId);
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(providerId)
+          && isValidUserProvider(incoming(), userId, providerId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(providerId)
+          && isValidUserProvider(incoming(), userId, providerId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseUrl', 'apiKey', 'apiFormat', 'isDemo', 'models', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(providerId)
+          && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/conversations/{conversationId}
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && parentUserExists(userId);
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidUserConversation(incoming(), userId, conversationId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidUserConversation(incoming(), userId, conversationId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'selectedProviderId', 'selectedModelId', 'systemPrompt', 'temperature', 'compactionsCount', 'messages', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && parentUserExists(userId);
+      }
+    }
+  }
+}
