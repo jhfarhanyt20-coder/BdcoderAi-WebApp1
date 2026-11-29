@@ -22,15 +22,21 @@ export interface ProviderValidationResult {
 }
 
 export const DEMO_BASE_URL = 'demo://zcode-sandbox';
+export const GEMINI_MANAGED_BASE_URL = 'gemini://server-managed';
 
 export function isDemoBaseUrl(baseUrl: string): boolean {
   return baseUrl.trim().toLowerCase() === DEMO_BASE_URL;
+}
+
+export function isManagedGeminiBaseUrl(baseUrl: string): boolean {
+  return baseUrl.trim().toLowerCase() === GEMINI_MANAGED_BASE_URL;
 }
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
   if (isDemoBaseUrl(trimmed)) return DEMO_BASE_URL;
+  if (isManagedGeminiBaseUrl(trimmed)) return GEMINI_MANAGED_BASE_URL;
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
   const withScheme = !hasScheme && trimmed.includes('.') ? `https://${trimmed}` : trimmed;
   return withScheme.replace(/\/+$/, '');
@@ -61,7 +67,7 @@ export function validateProviderDraft(draft: ProviderFormDraft): ProviderValidat
 
   if (!rawBaseUrl) {
     errors.baseUrl = 'Base URL is required.';
-  } else if (!isDemoBaseUrl(baseUrl)) {
+  } else if (!isDemoBaseUrl(baseUrl) && !isManagedGeminiBaseUrl(baseUrl)) {
     try {
       const parsed = new URL(baseUrl);
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
@@ -74,7 +80,7 @@ export function validateProviderDraft(draft: ProviderFormDraft): ProviderValidat
     }
   }
 
-  if (!apiKey && !isDemoBaseUrl(baseUrl)) {
+  if (!apiKey && !isDemoBaseUrl(baseUrl) && !isManagedGeminiBaseUrl(baseUrl)) {
     errors.apiKey = 'API key is required for external providers.';
   }
 

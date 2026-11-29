@@ -8,6 +8,12 @@ import {
 } from '../src/utils/modelMetadata';
 import type { ApiFormat, ChatAttachment, ProviderModelInfo } from '../src/types/provider';
 import { buildDemoReply, DEMO_MODELS } from './demoProvider';
+import {
+  discoverWorkingGeminiModels,
+  GEMINI_MANAGED_BASE_URL,
+  isGemini4Model,
+  streamManagedGeminiChat,
+} from './geminiService';
 import { safeFetchExternal, validateAndResolveExternalUrl } from './security';
 
 export interface ProxyModelsRequest {
@@ -236,6 +242,18 @@ export async function fetchModelsFromProvider(req: ProxyModelsRequest): Promise<
     };
   }
 
+  if (urlCheck.isManagedGemini) {
+    const verified = await discoverWorkingGeminiModels(undefined, false);
+    if (!verified.configured) {
+      throw new Error('Gemini API key is not configured in Settings > Secrets.');
+    }
+    return {
+      models: verified.workingModels,
+      resolvedFormat: 'gemini',
+      endpointUsed: GEMINI_MANAGED_BASE_URL,
+    };
+  }
+
   const detectedFormat = detectApiFormat(urlCheck.normalizedUrl, req.apiFormat);
   const attempts = buildModelsAttempts(urlCheck.normalizedUrl, req.apiFormat, detectedFormat);
   const trimmedKey = req.apiKey.trim();
@@ -333,6 +351,22 @@ export async function fetchSingleModelFromProvider(req: ProxySingleModelRequest)
       model: found,
       resolvedFormat: 'openai',
       endpointUsed: 'demo://zcode-sandbox/models',
+    };
+  }
+
+  if (urlCheck.isManagedGemini) {
+    const verified = await discoverWorkingGeminiModels(undefined, false);
+    const found = verified.workingModels.find((m) => m.id.toLowerCase() === modelId.toLowerCase()) ?? {
+      id: modelId,
+      name: modelId,
+      ownedBy: 'google',
+      capabilities: { streaming: true, vision: true, tools: true },
+      fetchedAt: Date.now(),
+    };
+    return {
+      model: found,
+      resolvedFormat: 'gemini',
+      endpointUsed: GEMINI_MANAGED_BASE_URL,
     };
   }
 
@@ -635,6 +669,16 @@ export async function streamChatFromProvider(res: Response, req: ProxyChatReques
 
   if (urlCheck.isDemo) {
     await streamDemoCompletion(res, req);
+    return;
+  }
+
+  if (urlCheck.isManagedGemini) {
+    await streamManagedGeminiChat(res, {
+      model: req.model,
+      messages: req.messages,
+      temperature: req.temperature,
+      maxTokens: req.maxTokens,
+    });
     return;
   }
 
@@ -957,12 +1001,17 @@ async function streamGeminiNative(res: Response, ctx: StreamContext) {
     .map((m) => m.content)
     .join('\n\n');
 
+  const generationConfig: Record<string, unknown> = {};
+  if (!isGemini4Model(ctx.model)) {
+    generationConfig.temperature = ctx.temperature;
+  }
+  if (ctx.maxTokens) {
+    generationConfig.maxOutputTokens = ctx.maxTokens;
+  }
+
   const body: Record<string, unknown> = {
     contents: toGeminiContents(ctx.messages),
-    generationConfig: {
-      temperature: ctx.temperature,
-      ...(ctx.maxTokens ? { maxOutputTokens: ctx.maxTokens } : {}),
-    },
+    ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
   };
   if (systemText) {
     body.systemInstruction = { parts: [{ text: systemText }] };

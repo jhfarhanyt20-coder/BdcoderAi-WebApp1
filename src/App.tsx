@@ -11,7 +11,12 @@ import type {
   CustomProvider,
   DeliverableFile,
 } from './types/provider';
-import { fetchProviderModels, fetchSingleModelInfo, streamProviderChat } from './utils/apiClient';
+import {
+  fetchProviderModels,
+  fetchServerGeminiWorkingModels,
+  fetchSingleModelInfo,
+  streamProviderChat,
+} from './utils/apiClient';
 import {
   deleteConversationFromCloud,
   deleteProviderFromCloud,
@@ -21,7 +26,11 @@ import {
   subscribeUserConversations,
   subscribeUserProviders,
 } from './utils/cloudSync';
-import { mergeModelMetadata } from './utils/modelMetadata';
+import {
+  GEMINI_MANAGED_BASE_URL,
+  isManagedGeminiBaseUrl,
+  mergeModelMetadata,
+} from './utils/modelMetadata';
 import {
   applyCompactionAtomically,
   buildCompactionPrompt,
@@ -36,14 +45,24 @@ import {
 } from './utils/compaction';
 import { getCopy } from './utils/i18n';
 import {
+  applyDeletedModelFilters,
   BDCODERAI_IDENTITY_DIRECTIVE,
   createSeedProviders,
+  DEMO_PROVIDER_ID,
+  getDeletedConversationIds,
+  getDeletedModelsMap,
+  getDeletedProviderIds,
   loadConversations,
   loadLanguage,
   loadProviders,
+  markConversationDeleted,
+  markModelDeleted,
+  markProviderDeleted,
   saveConversations,
   saveLanguage,
   saveProviders,
+  unmarkModelDeleted,
+  unmarkProviderDeleted,
 } from './utils/storage';
 import {
   buildZipBlob,
@@ -55,6 +74,8 @@ import { BdcoderLogo } from './components/BdcoderLogo';
 import { ChatView } from './components/ChatView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
+
+const GEMINI_MANAGED_PROVIDER_ID = 'provider-gemini-managed';
 
 function findDefaultSelection(providers: CustomProvider[]): {
   providerId?: string;
@@ -70,6 +91,10 @@ function findDefaultSelection(providers: CustomProvider[]): {
 
 function isDemoProvider(provider: CustomProvider): boolean {
   return Boolean(provider.isDemo) || provider.baseUrl.trim().toLowerCase().startsWith('demo://');
+}
+
+function isLocalOnlyProvider(provider: CustomProvider): boolean {
+  return isDemoProvider(provider) || isManagedGeminiBaseUrl(provider.baseUrl);
 }
 
 export default function App() {
@@ -110,6 +135,7 @@ export default function App() {
   const authUserRef = useRef<User | null>(null);
   const languageRef = useRef<AppLanguage>(language);
   const isStreamingRef = useRef(false);
+  const managedGeminiRef = useRef<CustomProvider | null>(null);
 
   const copy = getCopy(language);
 
@@ -148,6 +174,72 @@ export default function App() {
     }
   }, [conversations, authUser]);
 
+  // Auto-discover working models for the server-configured GEMINI_API_KEY (Settings > Secrets)
+  // while strictly honoring any provider or individual model the user has deleted.
+  useEffect(() => {
+    let cancelled = false;
+    const deletedProviders = getDeletedProviderIds();
+    if (deletedProviders.has(GEMINI_MANAGED_PROVIDER_ID)) {
+      return;
+    }
+
+    void fetchServerGeminiWorkingModels(false)
+      .then((res) => {
+        if (cancelled || !res.configured || res.workingModels.length === 0) return;
+        if (getDeletedProviderIds().has(GEMINI_MANAGED_PROVIDER_ID)) return;
+
+        const deletedModels = new Set(getDeletedModelsMap()[GEMINI_MANAGED_PROVIDER_ID] ?? []);
+        const filteredWorking = res.workingModels.filter((m) => !deletedModels.has(m.id));
+        const now = Date.now();
+        const geminiProvider: CustomProvider = {
+          id: GEMINI_MANAGED_PROVIDER_ID,
+          name: 'Google Gemini',
+          baseUrl: GEMINI_MANAGED_BASE_URL,
+          apiKey: '',
+          apiFormat: 'gemini',
+          models: filteredWorking,
+          createdAt: now,
+          updatedAt: now,
+          isDemo: false,
+        };
+        managedGeminiRef.current = geminiProvider;
+
+        setProviders((prev) => {
+          const exists = prev.some((p) => p.id === GEMINI_MANAGED_PROVIDER_ID);
+          if (exists) {
+            return prev.map((p) =>
+              p.id === GEMINI_MANAGED_PROVIDER_ID
+                ? {
+                    ...p,
+                    models: filteredWorking.length > 0 ? filteredWorking : p.models,
+                    updatedAt: now,
+                  }
+                : p,
+            );
+          }
+          return [geminiProvider, ...prev];
+        });
+
+        // Select first working Gemini model automatically if currently only on demo or empty
+        if (filteredWorking.length > 0) {
+          setSelectedProviderId((curr) => {
+            if (!curr || curr === DEMO_PROVIDER_ID) {
+              setSelectedModelId(filteredWorking[0].id);
+              return GEMINI_MANAGED_PROVIDER_ID;
+            }
+            return curr;
+          });
+        }
+      })
+      .catch(() => {
+        // Server GEMINI_API_KEY not configured or unreachable — keep user providers untouched
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Private per-user Firebase Auth + Firestore real-time Cloud Vault sync
   useEffect(() => {
     let unsubProviders: (() => void) | null = null;
@@ -184,29 +276,63 @@ export default function App() {
           (cloudProviders) => {
             if (cancelled) return;
 
+            const deletedProviders = getDeletedProviderIds();
+            const deletedModelsMap = getDeletedModelsMap();
+            const cleanedCloud = applyDeletedModelFilters(
+              cloudProviders,
+              deletedProviders,
+              deletedModelsMap,
+            );
+
             // One-time migration on sign-in: upload any local real providers not yet in cloud vault
+            // (strictly excluding anything the user deleted)
             if (migratedCloudUidRef.current !== user.uid) {
               migratedCloudUidRef.current = user.uid;
-              const localReal = loadProviders().filter((p) => !isDemoProvider(p));
+              const localReal = loadProviders().filter(
+                (p) => !isLocalOnlyProvider(p) && !deletedProviders.has(p.id),
+              );
               const existingKeys = new Set(
-                cloudProviders.map(
+                cleanedCloud.map(
                   (p) => `${p.baseUrl.trim().toLowerCase()}|${(p.apiKey ?? '').trim()}`,
                 ),
               );
               for (const localProv of localReal) {
                 const key = `${localProv.baseUrl.trim().toLowerCase()}|${(localProv.apiKey ?? '').trim()}`;
                 if (!existingKeys.has(key)) {
-                  void saveProviderToCloud(user.uid, localProv).catch(() => {
-                    // Errors are already logged by handleFirestoreError
-                  });
+                  void saveProviderToCloud(user.uid, localProv).catch(() => {});
                 }
               }
             }
 
-            const hasDemo = cloudProviders.some((p) => isDemoProvider(p));
-            const merged = hasDemo
-              ? cloudProviders
-              : [...cloudProviders, ...createSeedProviders()];
+            const merged: CustomProvider[] = [...cleanedCloud];
+
+            // Keep server-managed Gemini provider if configured and NOT deleted by user
+            const managedGemini = managedGeminiRef.current;
+            if (
+              managedGemini &&
+              !deletedProviders.has(GEMINI_MANAGED_PROVIDER_ID) &&
+              !merged.some((p) => p.id === GEMINI_MANAGED_PROVIDER_ID)
+            ) {
+              const filtered = applyDeletedModelFilters(
+                [managedGemini],
+                deletedProviders,
+                deletedModelsMap,
+              );
+              if (filtered.length > 0) {
+                merged.unshift(filtered[0]);
+              }
+            }
+
+            // NEVER resurrect Sandbox if the user deleted it or already has providers
+            if (merged.length === 0 && !deletedProviders.has(DEMO_PROVIDER_ID)) {
+              const seeded = applyDeletedModelFilters(
+                createSeedProviders(),
+                deletedProviders,
+                deletedModelsMap,
+              );
+              merged.push(...seeded);
+            }
+
             setProviders(merged);
           },
           () => {
@@ -216,16 +342,17 @@ export default function App() {
           },
         );
 
-        // Step 3: Subscribe to user's private conversations
+        // Step 3: Subscribe to user's private conversations (strictly honoring deleted sessions)
         unsubConversations = subscribeUserConversations(
           user.uid,
           (cloudConvs) => {
             if (cancelled || isStreamingRef.current) return;
+            const deletedConvIds = getDeletedConversationIds();
+            const filteredCloud = cloudConvs.filter((c) => !deletedConvIds.has(c.id));
+
             setConversations((prevLocal) => {
-              // Preserve full in-memory ZIP entries / deliverables for currently loaded messages
-              // so active session ZIP merging stays intact even after cloud snapshot refresh
               const localById = new Map(prevLocal.map((c) => [c.id, c]));
-              return cloudConvs.map((cloudConv) => {
+              return filteredCloud.map((cloudConv) => {
                 const local = localById.get(cloudConv.id);
                 if (!local) return cloudConv;
                 return {
@@ -293,11 +420,10 @@ export default function App() {
     try {
       await signOutUser();
     } finally {
-      // Immediately clear signed-in private cloud keys from memory back to clean local/guest state
       setAuthUser(null);
       migratedCloudUidRef.current = null;
       const localProviders = loadProviders();
-      setProviders(localProviders.length > 0 ? localProviders : createSeedProviders());
+      setProviders(localProviders);
       setConversations(loadConversations());
       setActiveConversationId(null);
       setActiveView('chat');
@@ -420,7 +546,6 @@ export default function App() {
             }),
           );
         } catch (listErr) {
-          // If listing fails, try single-model endpoint before surfacing error
           try {
             const single = await fetchSingleModelInfo({
               baseUrl: provider.baseUrl,
@@ -448,7 +573,6 @@ export default function App() {
           }
         }
 
-        // If selected model wasn't in the list or still lacked contextLength, query single-model info
         if (!matchedSelectedModel || !selectedHasContext) {
           try {
             const single = await fetchSingleModelInfo({
@@ -476,7 +600,7 @@ export default function App() {
         }
 
         const uid = authUserRef.current?.uid;
-        if (uid && updatedProviderSnapshot && !isDemoProvider(updatedProviderSnapshot)) {
+        if (uid && updatedProviderSnapshot && !isLocalOnlyProvider(updatedProviderSnapshot)) {
           void saveProviderToCloud(uid, updatedProviderSnapshot).catch(() => {});
         }
 
@@ -537,6 +661,21 @@ export default function App() {
       }
     }
 
+    // Track explicit model removals permanently and unmark explicitly saved provider/models
+    unmarkProviderDeleted(savedProvider.id);
+    const prevProvider = providers.find((p) => p.id === savedProvider.id);
+    const nextModelIds = new Set(savedProvider.models.map((m) => m.id));
+    for (const model of savedProvider.models) {
+      unmarkModelDeleted(savedProvider.id, model.id);
+    }
+    if (prevProvider) {
+      for (const oldModel of prevProvider.models) {
+        if (!nextModelIds.has(oldModel.id)) {
+          markModelDeleted(savedProvider.id, oldModel.id);
+        }
+      }
+    }
+
     setProviders((prev) => {
       const exists = prev.some((p) => p.id === savedProvider.id);
       if (exists) {
@@ -545,7 +684,7 @@ export default function App() {
       return [savedProvider, ...prev];
     });
 
-    if (authUser && !isDemoProvider(savedProvider)) {
+    if (authUser && !isLocalOnlyProvider(savedProvider)) {
       void saveProviderToCloud(authUser.uid, savedProvider).catch(() => {
         setAuthError('Could not save provider to Cloud Vault.');
       });
@@ -559,15 +698,67 @@ export default function App() {
   };
 
   const handleDeleteProvider = (providerId: string) => {
-    setProviders((prev) => prev.filter((p) => p.id !== providerId));
+    // Permanently record deletion tombstone & purge from localStorage/legacy keys
+    markProviderDeleted(providerId);
+    if (providerId === GEMINI_MANAGED_PROVIDER_ID) {
+      managedGeminiRef.current = null;
+    }
+
+    setProviders((prev) => {
+      const remaining = prev.filter((p) => p.id !== providerId);
+      if (selectedProviderId === providerId) {
+        const fallback = findDefaultSelection(remaining);
+        setSelectedProviderId(fallback.providerId);
+        setSelectedModelId(fallback.modelId);
+      }
+      return remaining;
+    });
+
     if (authUser) {
       void deleteProviderFromCloud(authUser.uid, providerId).catch(() => {});
     }
   };
 
+  const handleDeleteModel = (providerId: string, modelId: string) => {
+    // Permanently record model deletion tombstone so it never resurrects on sync or reload
+    markModelDeleted(providerId, modelId);
+
+    let updatedTarget: CustomProvider | null = null;
+    setProviders((prev) => {
+      const next = prev.map((p) => {
+        if (p.id !== providerId) return p;
+        const updated: CustomProvider = {
+          ...p,
+          models: p.models.filter((m) => m.id !== modelId),
+          updatedAt: Date.now(),
+        };
+        updatedTarget = updated;
+        return updated;
+      });
+
+      if (providerId === GEMINI_MANAGED_PROVIDER_ID && updatedTarget) {
+        managedGeminiRef.current = updatedTarget;
+      }
+
+      if (selectedProviderId === providerId && selectedModelId === modelId) {
+        const fallback = findDefaultSelection(next);
+        setSelectedProviderId(fallback.providerId);
+        setSelectedModelId(fallback.modelId);
+      }
+      return next;
+    });
+
+    if (authUser && updatedTarget && !isLocalOnlyProvider(updatedTarget)) {
+      void saveProviderToCloud(authUser.uid, updatedTarget).catch(() => {});
+    }
+  };
+
   const handleUpdateProviderModels = (providerId: string, updatedProvider: CustomProvider) => {
     setProviders((prev) => prev.map((p) => (p.id === providerId ? updatedProvider : p)));
-    if (authUser && !isDemoProvider(updatedProvider)) {
+    if (providerId === GEMINI_MANAGED_PROVIDER_ID) {
+      managedGeminiRef.current = updatedProvider;
+    }
+    if (authUser && !isLocalOnlyProvider(updatedProvider)) {
       void saveProviderToCloud(authUser.uid, updatedProvider).catch(() => {});
     }
   };
@@ -582,6 +773,8 @@ export default function App() {
   };
 
   const handleDeleteConversation = (id: string) => {
+    // Permanently tombstone & purge from localStorage/legacy keys so deleted sessions never return
+    markConversationDeleted(id);
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (activeConversationId === id) {
       setActiveConversationId(null);
@@ -933,7 +1126,7 @@ export default function App() {
               }),
             );
             const uid = authUserRef.current?.uid;
-            if (uid && completedConv) {
+            if (uid && completedConv && !getDeletedConversationIds().has(targetConvId)) {
               void saveConversationToCloud(uid, completedConv).catch(() => {});
             }
           },
@@ -1086,6 +1279,7 @@ export default function App() {
               language={language}
               onSaveProvider={handleSaveProvider}
               onDeleteProvider={handleDeleteProvider}
+              onDeleteModel={handleDeleteModel}
               onUpdateProviderModels={handleUpdateProviderModels}
               onBackToChat={() => setActiveView('chat')}
             />

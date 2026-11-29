@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -16,7 +17,11 @@ import type {
   CustomProvider,
   ProviderModelInfo,
 } from '../types/provider';
-import { fetchProviderModels, fetchSingleModelInfo } from '../utils/apiClient';
+import {
+  fetchProviderModels,
+  fetchSingleModelInfo,
+  verifyProviderWorkingModels,
+} from '../utils/apiClient';
 import { getCopy } from '../utils/i18n';
 import {
   filterAndRankModels,
@@ -62,6 +67,8 @@ export function ProviderForm({
   const [highlightedIdx, setHighlightedIdx] = useState(0);
   const [remoteModels, setRemoteModels] = useState<ProviderModelInfo[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [verifyingWorking, setVerifyingWorking] = useState(false);
+  const [verifySummary, setVerifySummary] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [fetchedSignature, setFetchedSignature] = useState<string>('');
   const [resolvedEndpoint, setResolvedEndpoint] = useState<string>('');
@@ -236,6 +243,56 @@ export function ProviderForm({
 
   const handleRemoveAddedModel = (modelId: string) => {
     setAddedModels((prev) => prev.filter((m) => m.id !== modelId));
+  };
+
+  const isGeminiTarget =
+    apiFormat === 'gemini' ||
+    baseUrl.toLowerCase().includes('generativelanguage.googleapis.com') ||
+    baseUrl.trim().toLowerCase() === 'gemini://server-managed';
+
+  const handleVerifyWorkingModels = async () => {
+    const normalizedUrl = normalizeBaseUrl(baseUrl);
+    if (!normalizedUrl) {
+      setFetchError('Enter a Base URL and API key above first.');
+      return;
+    }
+    setVerifyingWorking(true);
+    setFetchError(null);
+    setVerifySummary(null);
+    try {
+      const result = await verifyProviderWorkingModels({
+        baseUrl: normalizedUrl,
+        apiKey: apiKey.trim(),
+        apiFormat,
+      });
+      if (result.workingModels.length === 0) {
+        setFetchError(
+          result.failedModels[0]?.reason || 'No working models responded for this API key.',
+        );
+      } else {
+        setAddedModels((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const m of result.workingModels) {
+            byId.set(m.id, m);
+          }
+          return [...byId.values()];
+        });
+        setRemoteModels((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          for (const m of result.workingModels) {
+            byId.set(m.id, m);
+          }
+          return [...byId.values()];
+        });
+        setVerifySummary(
+          `Verified and added ${result.workingModels.length} working models (${result.testedCount} tested).`,
+        );
+      }
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : 'Failed to verify working models.');
+    } finally {
+      setVerifyingWorking(false);
+    }
   };
 
   const handleModelInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -513,6 +570,21 @@ export function ProviderForm({
                   {remoteModels.length} {copy.modelsAvailable}
                 </span>
               )}
+              {isGeminiTarget && (
+                <button
+                  type="button"
+                  onClick={() => void handleVerifyWorkingModels()}
+                  disabled={verifyingWorking || (!apiKey.trim() && baseUrl.trim() !== 'gemini://server-managed')}
+                  className="inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-600/15 px-2 py-0.5 text-blue-300 hover:bg-blue-600/25 disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  {verifyingWorking ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  <span>Test &amp; Add Working</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -655,9 +727,11 @@ export function ProviderForm({
           </div>
 
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            {resolvedEndpoint
-              ? `Synced from ${resolvedEndpoint}`
-              : copy.addModelHelper}
+            {verifySummary
+              ? verifySummary
+              : resolvedEndpoint
+                ? `Synced from ${resolvedEndpoint}`
+                : copy.addModelHelper}
           </p>
 
           {fetchError && !dropdownOpen && (

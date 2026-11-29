@@ -2,10 +2,12 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 
 export const DEMO_BASE_URL = 'demo://zcode-sandbox';
+export const GEMINI_MANAGED_BASE_URL = 'gemini://server-managed';
 
 export interface UrlValidationResult {
   ok: boolean;
   isDemo?: boolean;
+  isManagedGemini?: boolean;
   normalizedUrl?: string;
   error?: string;
 }
@@ -78,6 +80,10 @@ export function validateExternalBaseUrlSync(rawUrl: string): UrlValidationResult
     return { ok: true, isDemo: true, normalizedUrl: DEMO_BASE_URL };
   }
 
+  if (trimmed.toLowerCase() === GEMINI_MANAGED_BASE_URL) {
+    return { ok: true, isManagedGemini: true, normalizedUrl: GEMINI_MANAGED_BASE_URL };
+  }
+
   // Allow users to paste bare public domains like "api.zcode.ai/v1" or "openrouter.ai/api/v1"
   // without breaking explicit non-HTTPS scheme blocking (http://, file://, javascript:, etc.)
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
@@ -125,7 +131,7 @@ export function validateExternalBaseUrlSync(rawUrl: string): UrlValidationResult
 
 export async function validateAndResolveExternalUrl(rawUrl: string): Promise<UrlValidationResult> {
   const syncCheck = validateExternalBaseUrlSync(rawUrl);
-  if (!syncCheck.ok || syncCheck.isDemo || !syncCheck.normalizedUrl) {
+  if (!syncCheck.ok || syncCheck.isDemo || syncCheck.isManagedGemini || !syncCheck.normalizedUrl) {
     return syncCheck;
   }
 

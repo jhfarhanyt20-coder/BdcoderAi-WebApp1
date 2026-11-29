@@ -89,6 +89,58 @@ export async function fetchSingleModelInfo(params: {
   };
 }
 
+export interface VerifiedWorkingModelsResponse {
+  configured: boolean;
+  workingModels: ProviderModelInfo[];
+  failedModels: Array<{ id: string; reason: string }>;
+  testedCount: number;
+  checkedAt: number;
+}
+
+export async function fetchServerGeminiWorkingModels(
+  refresh = false,
+): Promise<VerifiedWorkingModelsResponse> {
+  const response = await fetch(`/api/gemini/working-models${refresh ? '?refresh=1' : ''}`);
+  const payload = (await response.json().catch(() => ({}))) as Partial<VerifiedWorkingModelsResponse> & {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || `Request failed with HTTP ${response.status}`);
+  }
+  return {
+    configured: Boolean(payload.configured),
+    workingModels: Array.isArray(payload.workingModels) ? payload.workingModels : [],
+    failedModels: Array.isArray(payload.failedModels) ? payload.failedModels : [],
+    testedCount: typeof payload.testedCount === 'number' ? payload.testedCount : 0,
+    checkedAt: typeof payload.checkedAt === 'number' ? payload.checkedAt : Date.now(),
+  };
+}
+
+export async function verifyProviderWorkingModels(params: {
+  baseUrl: string;
+  apiKey: string;
+  apiFormat: ApiFormat;
+}): Promise<VerifiedWorkingModelsResponse> {
+  const response = await fetch('/api/proxy/verify-models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Partial<VerifiedWorkingModelsResponse> & {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || `Request failed with HTTP ${response.status}`);
+  }
+  return {
+    configured: Boolean(payload.configured),
+    workingModels: Array.isArray(payload.workingModels) ? payload.workingModels : [],
+    failedModels: Array.isArray(payload.failedModels) ? payload.failedModels : [],
+    testedCount: typeof payload.testedCount === 'number' ? payload.testedCount : 0,
+    checkedAt: typeof payload.checkedAt === 'number' ? payload.checkedAt : Date.now(),
+  };
+}
+
 export interface StreamChatCallbacks {
   onDelta: (text: string) => void;
   onReasoning?: (text: string) => void;

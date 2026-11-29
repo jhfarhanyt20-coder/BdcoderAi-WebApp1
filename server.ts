@@ -1,9 +1,11 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { DEMO_MODELS } from './server/demoProvider';
+import { discoverWorkingGeminiModels } from './server/geminiService';
 import {
   fetchModelsFromProvider,
   fetchSingleModelFromProvider,
@@ -38,6 +40,79 @@ async function startServer() {
   // Built-in demo models endpoint for sandbox testing
   app.get('/api/demo/v1/models', (_req, res) => {
     res.json({ object: 'list', data: DEMO_MODELS });
+  });
+
+  // Live probe of working Gemini models for the server-configured GEMINI_API_KEY
+  app.get('/api/gemini/working-models', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const result = await discoverWorkingGeminiModels(undefined, refresh);
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to verify server Gemini models.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Live probe of working models for a user-provided Gemini API key in Settings
+  app.post('/api/proxy/verify-models', async (req, res) => {
+    const { baseUrl, apiKey, apiFormat } = req.body ?? {};
+    const urlStr = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+    const keyStr = typeof apiKey === 'string' ? apiKey.trim() : '';
+    const format = parseFormat(apiFormat);
+
+    if (urlStr === 'gemini://server-managed') {
+      try {
+        const result = await discoverWorkingGeminiModels(undefined, true);
+        res.json(result);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to verify Gemini models.';
+        res.status(502).json({ error: message });
+      }
+      return;
+    }
+
+    const isGeminiEndpoint =
+      format === 'gemini' || urlStr.toLowerCase().includes('generativelanguage.googleapis.com');
+
+    if (isGeminiEndpoint) {
+      if (!keyStr) {
+        res.status(400).json({ error: 'Gemini API key is required to verify working models.' });
+        return;
+      }
+      try {
+        const result = await discoverWorkingGeminiModels(keyStr, true);
+        res.json(result);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to verify Gemini models.';
+        res.status(502).json({ error: message });
+      }
+      return;
+    }
+
+    // For non-Gemini providers, return live fetched models
+    if (!urlStr) {
+      res.status(400).json({ error: 'Base URL is required.' });
+      return;
+    }
+    try {
+      const fetched = await fetchModelsFromProvider({
+        baseUrl: urlStr,
+        apiKey: keyStr,
+        apiFormat: format,
+      });
+      res.json({
+        configured: true,
+        workingModels: fetched.models.slice(0, 20),
+        failedModels: [],
+        testedCount: fetched.models.length,
+        checkedAt: Date.now(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to verify provider models.';
+      res.status(502).json({ error: message });
+    }
   });
 
   // Proxy route to fetch & normalize models from any custom provider

@@ -13,7 +13,12 @@ const STORAGE_KEYS = {
   language: 'bdcoderai.language.v1',
   migratedProviders: 'bdcoderai.migrated.providers.v1',
   migratedConversations: 'bdcoderai.migrated.conversations.v1',
+  deletedProviders: 'bdcoderai.deleted.providers.v1',
+  deletedConversations: 'bdcoderai.deleted.conversations.v1',
+  deletedModels: 'bdcoderai.deleted.models.v1',
 } as const;
+
+export const DEMO_PROVIDER_ID = 'provider-bdcoderai-demo';
 
 const LEGACY_PROVIDER_KEYS = [
   'omniroute.providers.v1',
@@ -82,8 +87,8 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     id: 'gemini',
     label: 'Google Gemini',
     name: 'Google Gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    apiFormat: 'openai',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    apiFormat: 'gemini',
     placeholderKey: 'AIza...',
   },
   {
@@ -164,7 +169,7 @@ export function createSeedProviders(): CustomProvider[] {
   const now = Date.now();
   return [
     {
-      id: 'provider-bdcoderai-demo',
+      id: DEMO_PROVIDER_ID,
       name: 'BdcoderAI (Sandbox)',
       baseUrl: DEMO_BASE_URL,
       apiKey: '',
@@ -214,28 +219,218 @@ function mergeModelsDeduplicated(a: ProviderModelInfo[], b: ProviderModelInfo[])
   return [...byId.values()];
 }
 
+function parseJsonArray<T>(raw: string | null): T[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseStringSet(key: string): Set<string> {
+  try {
+    const arr = parseJsonArray<unknown>(window.localStorage.getItem(key)).filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    return new Set(arr);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveStringSet(key: string, set: Set<string>): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify([...set].slice(-500)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getDeletedProviderIds(): Set<string> {
+  return parseStringSet(STORAGE_KEYS.deletedProviders);
+}
+
+export function markProviderDeleted(providerId: string): void {
+  const deleted = getDeletedProviderIds();
+  deleted.add(providerId);
+  saveStringSet(STORAGE_KEYS.deletedProviders, deleted);
+
+  try {
+    // Immediately purge from primary localStorage and any legacy keys so it can never resurrect
+    const current = parseJsonArray<CustomProvider>(
+      window.localStorage.getItem(STORAGE_KEYS.providers),
+    ).filter((p) => isValidProviderRecord(p) && p.id !== providerId);
+    saveProviders(current);
+
+    for (const key of LEGACY_PROVIDER_KEYS) {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        const filtered = parseJsonArray<CustomProvider>(raw).filter(
+          (p) => isValidProviderRecord(p) && p.id !== providerId,
+        );
+        if (filtered.length === 0) {
+          window.localStorage.removeItem(key);
+        } else {
+          window.localStorage.setItem(key, JSON.stringify(filtered));
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function unmarkProviderDeleted(providerId: string): void {
+  const deleted = getDeletedProviderIds();
+  if (deleted.delete(providerId)) {
+    saveStringSet(STORAGE_KEYS.deletedProviders, deleted);
+  }
+}
+
+export function getDeletedModelsMap(): Record<string, string[]> {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.deletedModels);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        out[k] = v.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveDeletedModelsMap(map: Record<string, string[]>): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.deletedModels, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function markModelDeleted(providerId: string, modelId: string): void {
+  const map = getDeletedModelsMap();
+  const next = new Set(map[providerId] ?? []);
+  next.add(modelId);
+  map[providerId] = [...next].slice(-200);
+  saveDeletedModelsMap(map);
+
+  try {
+    const current = parseJsonArray<CustomProvider>(
+      window.localStorage.getItem(STORAGE_KEYS.providers),
+    ).filter(isValidProviderRecord);
+    if (current.some((p) => p.id === providerId)) {
+      const updated = current.map((p) =>
+        p.id === providerId ? { ...p, models: p.models.filter((m) => m.id !== modelId) } : p,
+      );
+      saveProviders(updated);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function unmarkModelDeleted(providerId: string, modelId: string): void {
+  const map = getDeletedModelsMap();
+  const existing = map[providerId];
+  if (!existing || !existing.includes(modelId)) return;
+  const filtered = existing.filter((id) => id !== modelId);
+  if (filtered.length === 0) {
+    delete map[providerId];
+  } else {
+    map[providerId] = filtered;
+  }
+  saveDeletedModelsMap(map);
+}
+
+export function getDeletedConversationIds(): Set<string> {
+  return parseStringSet(STORAGE_KEYS.deletedConversations);
+}
+
+export function markConversationDeleted(conversationId: string): void {
+  const deleted = getDeletedConversationIds();
+  deleted.add(conversationId);
+  saveStringSet(STORAGE_KEYS.deletedConversations, deleted);
+
+  try {
+    const current = parseJsonArray<Conversation>(
+      window.localStorage.getItem(STORAGE_KEYS.conversations),
+    ).filter((c) => c && c.id !== conversationId);
+    saveConversations(current);
+
+    for (const key of LEGACY_CONVERSATION_KEYS) {
+      const raw = window.localStorage.getItem(key);
+      if (raw) {
+        const filtered = parseJsonArray<Conversation>(raw).filter(
+          (c) => c && c.id !== conversationId,
+        );
+        if (filtered.length === 0) {
+          window.localStorage.removeItem(key);
+        } else {
+          window.localStorage.setItem(key, JSON.stringify(filtered));
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function applyDeletedModelFilters(
+  providers: CustomProvider[],
+  deletedProviders = getDeletedProviderIds(),
+  deletedModelsMap = getDeletedModelsMap(),
+): CustomProvider[] {
+  return providers
+    .filter((p) => !deletedProviders.has(p.id))
+    .map((p) => {
+      const removedModels = deletedModelsMap[p.id];
+      if (!removedModels || removedModels.length === 0) return p;
+      const removedSet = new Set(removedModels);
+      return {
+        ...p,
+        models: p.models.filter((m) => !removedSet.has(m.id)),
+      };
+    });
+}
+
 /**
  * Losslessly merges current and legacy provider lists so user-configured
  * custom providers (Base URL, API Key, Models) are always preserved and
- * placed ahead of the built-in sandbox provider.
+ * placed ahead of the built-in sandbox provider, while strictly respecting
+ * permanently deleted provider and model tombstones.
  */
 export function mergeProviderLists(
   primary: CustomProvider[],
   legacyLists: CustomProvider[][],
+  deletedProviderIds: Set<string> = new Set(),
+  deletedModelsMap: Record<string, string[]> = {},
 ): CustomProvider[] {
   const realByKey = new Map<string, CustomProvider>();
-  let demoProvider: CustomProvider = createSeedProviders()[0];
+  let demoProvider: CustomProvider | null = deletedProviderIds.has(DEMO_PROVIDER_ID)
+    ? null
+    : createSeedProviders()[0];
 
   const allLists = [primary, ...legacyLists];
   for (const list of allLists) {
     for (const item of list) {
       if (!isValidProviderRecord(item)) continue;
+      if (deletedProviderIds.has(item.id)) continue;
 
       if (isDemoProviderRecord(item)) {
-        demoProvider = {
-          ...demoProvider,
-          models: mergeModelsDeduplicated(demoProvider.models, item.models),
-        };
+        if (demoProvider) {
+          demoProvider = {
+            ...demoProvider,
+            models: mergeModelsDeduplicated(demoProvider.models, item.models),
+          };
+        }
         continue;
       }
 
@@ -262,17 +457,20 @@ export function mergeProviderLists(
     (a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
   );
 
-  return [...realProviders, demoProvider];
+  const combined = demoProvider ? [...realProviders, demoProvider] : realProviders;
+  return applyDeletedModelFilters(combined, deletedProviderIds, deletedModelsMap);
 }
 
 export function mergeConversationLists(
   primary: Conversation[],
   legacyLists: Conversation[][],
+  deletedConversationIds: Set<string> = new Set(),
 ): Conversation[] {
   const byId = new Map<string, Conversation>();
   for (const list of [primary, ...legacyLists]) {
     for (const conv of list) {
       if (!conv || typeof conv.id !== 'string' || !Array.isArray(conv.messages)) continue;
+      if (deletedConversationIds.has(conv.id)) continue;
       const existing = byId.get(conv.id);
       if (!existing || (conv.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
         byId.set(conv.id, conv);
@@ -282,32 +480,34 @@ export function mergeConversationLists(
   return [...byId.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 
-function parseJsonArray<T>(raw: string | null): T[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
-  } catch {
-    return [];
-  }
-}
-
 export function loadProviders(): CustomProvider[] {
   try {
+    const deletedProviders = getDeletedProviderIds();
+    const deletedModelsMap = getDeletedModelsMap();
     const currentRaw = window.localStorage.getItem(STORAGE_KEYS.providers);
-    const currentList = parseJsonArray<CustomProvider>(currentRaw).filter(isValidProviderRecord);
+    const currentList = applyDeletedModelFilters(
+      parseJsonArray<CustomProvider>(currentRaw).filter(isValidProviderRecord),
+      deletedProviders,
+      deletedModelsMap,
+    );
     const alreadyMigrated = window.localStorage.getItem(STORAGE_KEYS.migratedProviders) === '1';
-    const hasCurrentReal = currentList.some((p) => !isDemoProviderRecord(p));
 
-    if (alreadyMigrated && hasCurrentReal) {
+    // Once initialized (even if the user deleted every provider leaving `[]`), NEVER resurrect deleted items
+    if (alreadyMigrated && currentRaw !== null) {
       return currentList;
     }
 
-    // Collect any legacy provider records (e.g. from omniroute.providers.v1 before rename to BdcoderAI)
+    // One-time legacy migration (e.g. from omniroute.providers.v1)
     const legacyKeys = new Set<string>(LEGACY_PROVIDER_KEYS);
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
-      if (key && key !== STORAGE_KEYS.providers && /provider/i.test(key)) {
+      if (
+        key &&
+        key !== STORAGE_KEYS.providers &&
+        key !== STORAGE_KEYS.deletedProviders &&
+        key !== STORAGE_KEYS.migratedProviders &&
+        /provider/i.test(key)
+      ) {
         legacyKeys.add(key);
       }
     }
@@ -315,28 +515,39 @@ export function loadProviders(): CustomProvider[] {
     const legacyLists: CustomProvider[][] = [];
     for (const key of legacyKeys) {
       const items = parseJsonArray<CustomProvider>(window.localStorage.getItem(key)).filter(
-        isValidProviderRecord,
+        (p) => isValidProviderRecord(p) && !deletedProviders.has(p.id),
       );
       if (items.length > 0) {
         legacyLists.push(items);
       }
+      // Clean up legacy key after reading so deleted providers can never resurrect from it
+      if (LEGACY_PROVIDER_KEYS.includes(key)) {
+        window.localStorage.removeItem(key);
+      }
     }
 
-    const hasAnyLegacyReal = legacyLists.some((list) => list.some((p) => !isDemoProviderRecord(p)));
-
-    if (hasAnyLegacyReal || legacyLists.length > 0 || hasCurrentReal) {
-      const merged = mergeProviderLists(currentList, legacyLists);
+    if (legacyLists.length > 0) {
+      const merged = applyDeletedModelFilters(
+        mergeProviderLists(currentList, legacyLists, deletedProviders),
+        deletedProviders,
+        deletedModelsMap,
+      );
       saveProviders(merged);
       window.localStorage.setItem(STORAGE_KEYS.migratedProviders, '1');
       return merged;
     }
 
-    if (currentRaw !== null && currentList.length > 0) {
+    if (currentRaw !== null) {
       window.localStorage.setItem(STORAGE_KEYS.migratedProviders, '1');
       return currentList;
     }
 
-    const seeded = createSeedProviders();
+    const seeded = applyDeletedModelFilters(
+      createSeedProviders(),
+      deletedProviders,
+      deletedModelsMap,
+    );
+    saveProviders(seeded);
     window.localStorage.setItem(STORAGE_KEYS.migratedProviders, '1');
     return seeded;
   } catch {
@@ -354,9 +565,11 @@ export function saveProviders(providers: CustomProvider[]): void {
 
 export function loadConversations(): Conversation[] {
   try {
+    const deletedIds = getDeletedConversationIds();
     const currentList = parseJsonArray<Conversation>(
       window.localStorage.getItem(STORAGE_KEYS.conversations),
-    );
+    ).filter((c) => c && typeof c.id === 'string' && !deletedIds.has(c.id));
+
     const alreadyMigrated =
       window.localStorage.getItem(STORAGE_KEYS.migratedConversations) === '1';
     if (alreadyMigrated) {
@@ -365,16 +578,19 @@ export function loadConversations(): Conversation[] {
 
     const legacyLists: Conversation[][] = [];
     for (const key of LEGACY_CONVERSATION_KEYS) {
-      const items = parseJsonArray<Conversation>(window.localStorage.getItem(key));
+      const items = parseJsonArray<Conversation>(window.localStorage.getItem(key)).filter(
+        (c) => c && typeof c.id === 'string' && !deletedIds.has(c.id),
+      );
       if (items.length > 0) {
         legacyLists.push(items);
       }
+      window.localStorage.removeItem(key);
     }
 
     window.localStorage.setItem(STORAGE_KEYS.migratedConversations, '1');
 
     if (legacyLists.length > 0) {
-      const merged = mergeConversationLists(currentList, legacyLists);
+      const merged = mergeConversationLists(currentList, legacyLists, deletedIds);
       saveConversations(merged);
       return merged;
     }
@@ -387,7 +603,6 @@ export function loadConversations(): Conversation[] {
 
 export function saveConversations(conversations: Conversation[]): void {
   try {
-    // Strip large inline image dataUrls only if storage quota is exceeded
     window.localStorage.setItem(STORAGE_KEYS.conversations, JSON.stringify(conversations));
   } catch {
     try {
